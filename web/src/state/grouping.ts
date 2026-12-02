@@ -7,6 +7,7 @@
 import type { ResourceRef } from "../transport";
 import { FORMAT_ROLES, type KnownFormat } from "../util";
 import { loadGameDb, winningKey } from "../gamedb/load";
+import { expandUnits } from "../gamedb/patterns";
 
 /** Per-unit / per-entry render facts that heuristics otherwise have to guess (tile width is the big one). */
 export interface RenderHints {
@@ -39,10 +40,15 @@ export type FormatRole = Lowercase<KnownFormat>;
 /** One hand-specified unit. A role is one member index, or a list when several files share it. */
 export type ExplicitMember = Partial<Record<FormatRole, number | number[]>> & {
   playbackRate?: number;
+  /** Optional display name. It is not a file role. */
+  label?: string;
 };
 
 /** Every file an explicit unit names, with each role expanded to a list of refs. */
-export type ExplicitUnit = Partial<Record<FormatRole, ResourceRef[]>>;
+export type ExplicitUnit = Partial<Record<FormatRole, ResourceRef[]>> & {
+  /** Display name from the manifest unit, when it has one. */
+  label?: string;
+};
 
 /** Grouping for one NARC. Indexes listed in `units` resolve before a stride. */
 export interface GroupingSpec {
@@ -194,11 +200,18 @@ export function explicitIssues(units: unknown, strategy?: string): string[] {
     return ["explicit units are not a list"];
   }
 
-  // One unit at a time, in declaration order.
+  // Pattern rows expand first. A pattern error rejects the list.
+  const expanded = expandUnits(units);
+
+  if (expanded.issues.length > 0) {
+    return expanded.issues;
+  }
+
+  // One expanded unit at a time, in order.
   const issues: string[] = [];
 
-  for (let index = 0; index < units.length; index++) {
-    const problems = unitIssues(units[index], index);
+  for (let index = 0; index < expanded.units.length; index++) {
+    const problems = unitIssues(expanded.units[index], index);
 
     for (const problem of problems) {
       issues.push(problem);
@@ -214,8 +227,8 @@ function unitIssues(unit: unknown, index: number): string[] {
     return [`unit ${index} is not an object`];
   }
 
-  // A unit with no roles groups nothing.
-  const keys = Object.keys(unit);
+  // The label is display text. The other keys are files.
+  const keys = memberKeys(unit);
 
   if (keys.length === 0) {
     return [`unit ${index} has no members`];
@@ -289,6 +302,34 @@ export function playbackRateFor(
   }
 
   return rate;
+}
+
+/** Role keys on a unit. The label is not a file. */
+function memberKeys(unit: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+
+  for (const key of Object.keys(unit)) {
+    if (key === "label") {
+      continue;
+    }
+
+    keys.push(key);
+  }
+
+  return keys;
+}
+
+/** Non-blank display text, or null when the value cannot be shown. */
+function usableLabel(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  if (value.trim() === "") {
+    return null;
+  }
+
+  return value;
 }
 
 /** One bad role or index, or null when the pair is usable. */
@@ -438,10 +479,17 @@ export function explicitUnitsIn(
     return null;
   }
 
-  return grouping.units;
+  return plainUnits(grouping.units);
 }
 
-/** Full explicit unit for `id`, or null when no valid unit lists it. */
+/** Units with any pattern rows expanded. A plain list comes back with the same units. */
+function plainUnits(units: readonly unknown[]): ExplicitMember[] {
+  const expanded = expandUnits(units);
+
+  return expanded.units as ExplicitMember[];
+}
+
+/** Full explicit unit for `id`, or null when no valid unit lists it. The unit keeps its label. */
 export function resolveExplicitUnit(
   gameCode: string | undefined,
   narcPath: string | null,
@@ -449,6 +497,26 @@ export function resolveExplicitUnit(
   id: number,
 ): ExplicitUnit | null {
   return resolveExplicitUnitIn(db, gameCode, narcPath, container, id);
+}
+
+/** Display text of the first explicit unit that lists `id`, or null. */
+export function resolveExplicitLabel(
+  gameCode: string | undefined,
+  narcPath: string | null,
+  id: number,
+): string | null {
+  // The container is unused. A label is text on the unit, not a file ref.
+  const unit = resolveExplicitUnit(gameCode, narcPath, 0, id);
+  return labelOf(unit);
+}
+
+/** The unit's label, or null when the unit or the text is absent. */
+export function labelOf(unit: ExplicitUnit | null): string | null {
+  if (unit === null) {
+    return null;
+  }
+
+  return usableLabel(unit.label);
 }
 
 /** Full explicit unit from one document. Stride groupings are not expanded. */
@@ -507,6 +575,12 @@ export function resolveSpriteUnitIn(
 
   if (issues.length > 0) {
     return null;
+  }
+
+  // Pattern rows resolve like the plain units they expand to.
+  if (grouping.units !== undefined) {
+    const units = plainUnits(grouping.units);
+    return groupUnit({ ...grouping, units }, entries, id, container);
   }
 
   return groupUnit(grouping, entries, id, container);
@@ -599,6 +673,13 @@ function firstSpriteRefs(files: ExplicitUnit): SpriteUnit {
 /** Every role on an explicit unit, each expanded to refs in this container. */
 function fileUnitFrom(unit: ExplicitMember, container: number): ExplicitUnit {
   const out: ExplicitUnit = {};
+
+  // Display text stays with the expanded files when it can be shown.
+  const label = usableLabel(unit.label);
+
+  if (label !== null) {
+    out.label = label;
+  }
 
   for (const role of FORMAT_ROLES) {
     const indexes = memberIndexes(unit[role as FormatRole]);
